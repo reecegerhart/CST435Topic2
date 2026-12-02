@@ -65,6 +65,6 @@ def client(monkeypatch):
 
     main._predictors.clear()
     with TestClient(main.app) as c:
-        c._store = store  # exposed for assertions
+        c._store = store  # exposepython -m db.comparison_tabled for assertions
         yield c
     main._predictors.clear()
