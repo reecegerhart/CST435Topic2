@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Dict, Optional
 
 import pandas as pd
@@ -87,6 +87,20 @@ app.add_middleware(
 # ---------------------------------------------------------------------------
 # helpers
 # ---------------------------------------------------------------------------
+@contextmanager
+def _supabase():
+    """Turn any Supabase/network failure into a clean 503 instead of a 500 trace."""
+    try:
+        yield
+    except HTTPException:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any client/network error means the DB is unavailable
+        raise HTTPException(
+            status_code=503,
+            detail="Supabase is unavailable right now; please try again shortly.",
+        ) from exc
+
+
 def _git_sha() -> str:
     if os.environ.get("RENDER_GIT_COMMIT"):
         return os.environ["RENDER_GIT_COMMIT"][:7]
@@ -115,7 +129,8 @@ def _resolve_run_id(run_id: Optional[int]) -> int:
     """Use the requested run, else the active one (read from Supabase)."""
     if run_id is not None:
         return run_id
-    active = db.get_active_run_id()
+    with _supabase():
+        active = db.get_active_run_id()
     if active is None:
         raise HTTPException(
             status_code=404,
@@ -127,7 +142,8 @@ def _resolve_run_id(run_id: Optional[int]) -> int:
 
 def _get_predictor(run_id: int) -> Predictor:
     if run_id not in _predictors:
-        model_b64 = db.get_run_artifact(run_id)
+        with _supabase():
+            model_b64 = db.get_run_artifact(run_id)
         if model_b64 is None:
             raise HTTPException(status_code=404, detail="run_id not found")
         _predictors[run_id] = load_predictor(model_b64)
@@ -155,17 +171,19 @@ def _validate_features(features: dict) -> dict:
 
 def _log_predictions(run_id: int, records: list, results: list) -> None:
     """Write one predictions row per scored record (inputs are stored hashed)."""
-    db.insert_predictions(
-        [
-            {
-                "request_hash": hash_features(rec),
-                "predicted_label": label,
-                "predicted_proba": proba,
-                "served_by_run_id": run_id,
-            }
-            for rec, (label, proba) in zip(records, results)
-        ]
-    )
+    rows = [
+        {
+            "request_hash": hash_features(rec),
+            "predicted_label": label,
+            "predicted_proba": proba,
+            "served_by_run_id": run_id,
+        }
+        for rec, (label, proba) in zip(records, results)
+    ]
+    # The audit trail is part of the product: if it cannot be written we fail
+    # (503) rather than return a prediction that was never logged.
+    with _supabase():
+        db.insert_predictions(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -234,12 +252,15 @@ def schema(run_id: Optional[int] = None) -> SchemaResponse:
 @app.get("/runs", response_model=list[Run], tags=["runs"])
 def list_runs() -> list[Run]:
     """The latest 50 training runs."""
-    return [Run(**row) for row in db.latest_runs(limit=50)]
+    with _supabase():
+        rows = db.latest_runs(limit=50)
+    return [Run(**row) for row in rows]
 
 
 @app.get("/runs/{run_id}", response_model=Run, tags=["runs"])
 def get_run(run_id: int) -> Run:
-    row = db.get_run(run_id)
+    with _supabase():
+        row = db.get_run(run_id)
     if row is None:
         raise HTTPException(status_code=404, detail="run_id not found")
     return Run(**row)
@@ -255,7 +276,9 @@ def audit(run_id: Optional[int] = None, by: Optional[str] = None) -> AuditRespon
     if by is not None and by not in PROTECTED_COLS:
         raise HTTPException(422, detail=f"'by' must be one of {PROTECTED_COLS}")
     rid = _resolve_run_id(run_id)
-    rows = [r for r in db.get_audit(rid) if by is None or r["attribute"] == by]
+    with _supabase():
+        audit_rows = db.get_audit(rid)
+    rows = [r for r in audit_rows if by is None or r["attribute"] == by]
     return AuditResponse(
         run_id=rid,
         rows=[
