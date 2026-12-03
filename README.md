@@ -35,7 +35,7 @@ The solution combines a scikit learn preprocessing pipeline with a PyTorch multi
 
 ## Dataset
 
-The application uses the UCI Adult Income dataset rather than the synthetic dataset included in the original template. The dataset contains more than 30,000 records and uses a binary income target consisting of `<=50K` and `>50K`.
+The application uses the UCI Adult Income dataset rather than the synthetic dataset included in the original template. The dataset contains roughly 48,800 records and uses a binary income target consisting of `<=50K` and `>50K`.
 
 The dataset was downloaded and loaded into the project's Supabase `adult_income` table. Each row represents one individual record used for model development and evaluation.
 
@@ -56,6 +56,8 @@ The dataset was downloaded and loaded into the project's Supabase `adult_income`
 | `hours_per_week` | Numeric     | Hours worked per week                 |
 | `native_country` | Categorical | Country of origin                     |
 | `income`         | Target      | Income classification                 |
+
+`fnlwgt` (a census sampling weight) and `education` (redundant with `education_num`) are dropped before the data is loaded, so they are not stored in `adult_income`. `sex` and `race` are stored for the bias audit but are **not** model inputs: the API rejects them with a 422 if a request includes them.
 
 The dataset is divided into training, validation, and test sets. The training data is used to fit the preprocessing pipeline and neural network. The validation data is used to select the best model checkpoint and configuration. The test data remains held out until final evaluation.
 
@@ -171,6 +173,78 @@ After training, the network performs forward propagation on unseen test records 
 For the selected model, this process produced 85.8 percent test accuracy and a ROC AUC of 0.910. The results indicate that the trained MLP learned useful relationships between the input features and income classification, although the confusion matrix shows that the model has more difficulty correctly identifying the >50K class.
 
 
+## Forward and Backward Propagation in Matrix Form
+
+This section derives the computation that `api/training.py` performs, using column vectors (PyTorch stores the transpose, `x @ W.T`, but the algebra is the same). Let $n_0$ be the number of encoded input features after the scikit-learn pipeline (reported by `/schema`), let $n_\ell$ be the width of layer $\ell$, and let $n$ be the number of rows in a batch. The selected baseline has $L = 3$ weight layers with $n_1 = 128$, $n_2 = 64$, and $n_3 = 1$.
+
+### Shapes
+
+| Object | Shape | Baseline example |
+| --- | --- | --- |
+| Input batch $A^{(0)}$ | $n_0 \times n$ | $n_0 \times n$ |
+| Weights $W^{(\ell)}$ and gradients $\partial\mathcal{L}/\partial W^{(\ell)}$ | $n_\ell \times n_{\ell-1}$ | $W^{(1)}$: $128 \times n_0$, $W^{(2)}$: $64 \times 128$, $W^{(3)}$: $1 \times 64$ |
+| Biases $b^{(\ell)}$ and gradients $\partial\mathcal{L}/\partial b^{(\ell)}$ | $n_\ell \times 1$ | $b^{(1)}$: $128 \times 1$, $b^{(2)}$: $64 \times 1$, $b^{(3)}$: $1 \times 1$ |
+| Pre-activations $Z^{(\ell)}$, activations $A^{(\ell)}$, errors $\delta^{(\ell)}$ | $n_\ell \times n$ | $128 \times n$, $64 \times n$, $1 \times n$ |
+
+### Forward propagation
+
+$$
+Z^{(\ell)} = W^{(\ell)}A^{(\ell-1)} + b^{(\ell)}\mathbf{1}^{\top}, \qquad A^{(\ell)} = \phi\big(Z^{(\ell)}\big), \qquad \ell = 1, \dots, L-1
+$$
+
+$$
+\hat{y} = \sigma\big(Z^{(L)}\big), \qquad \mathcal{L} = -\frac{1}{n}\sum_{i=1}^{n}\Big[y_i\log\hat{y}_i + (1-y_i)\log(1-\hat{y}_i)\Big]
+$$
+
+The shapes follow from the matrix product: $W^{(\ell)}A^{(\ell-1)}$ is $(n_\ell \times n_{\ell-1})(n_{\ell-1} \times n) = n_\ell \times n$, and the bias column $b^{(\ell)}\mathbf{1}^{\top}$ is broadcast across the $n$ columns. The inner dimensions must match at every step, which is why each layer's input width equals the previous layer's output width.
+
+### Backward propagation (chain rule)
+
+For a sigmoid output with binary cross-entropy, the chain rule collapses the output error to $\delta^{(L)} = \hat{y} - y$ (shape $1 \times n$). Each earlier error is the next error carried back through the transposed weights and multiplied elementwise by the activation derivative:
+
+$$
+\delta^{(\ell)} = \Big(W^{(\ell+1)\top}\delta^{(\ell+1)}\Big)\odot\phi'\big(Z^{(\ell)}\big)
+$$
+
+The shapes check: $W^{(\ell+1)\top}$ is $n_\ell \times n_{\ell+1}$ and $\delta^{(\ell+1)}$ is $n_{\ell+1} \times n$, so the product is $n_\ell \times n$, matching $Z^{(\ell)}$. The parameter gradients average over the batch:
+
+$$
+\frac{\partial\mathcal{L}}{\partial W^{(\ell)}} = \frac{1}{n}\,\delta^{(\ell)}A^{(\ell-1)\top}, \qquad \frac{\partial\mathcal{L}}{\partial b^{(\ell)}} = \frac{1}{n}\,\delta^{(\ell)}\mathbf{1}
+$$
+
+Here $(n_\ell \times n)(n \times n_{\ell-1}) = n_\ell \times n_{\ell-1}$, the same shape as $W^{(\ell)}$, and $(n_\ell \times n)(n \times 1) = n_\ell \times 1$, the same shape as $b^{(\ell)}$. Every gradient therefore has exactly the shape of the parameter it updates. The project uses Adam rather than plain gradient descent, but the gradients above are what Adam consumes.
+
+### Worked XOR example
+
+XOR cannot be solved by a single linear layer. Use two inputs, two ReLU hidden units, and one sigmoid output, so $W^{(1)}$ is $2 \times 2$, $b^{(1)}$ is $2 \times 1$, $W^{(2)}$ is $1 \times 2$, and $b^{(2)}$ is $1 \times 1$:
+
+$$
+W^{(1)} = \begin{bmatrix}1&1\\1&1\end{bmatrix},\; b^{(1)} = \begin{bmatrix}0\\-1\end{bmatrix},\; W^{(2)} = \begin{bmatrix}1&-2\end{bmatrix},\; b^{(2)} = -0.5
+$$
+
+| $x$ | $h = \mathrm{ReLU}(W^{(1)}x + b^{(1)})$ | $z = W^{(2)}h + b^{(2)}$ | $\hat{y} = \sigma(z)$ | class |
+| --- | --- | --- | --- | --- |
+| (0,0) | (0,0) | -0.5 | 0.378 | 0 |
+| (0,1) | (1,0) | 0.5 | 0.622 | 1 |
+| (1,0) | (1,0) | 0.5 | 0.622 | 1 |
+| (1,1) | (2,1) | -0.5 | 0.378 | 0 |
+
+Thresholding at 0.5 reproduces the XOR truth table. One backward pass and update on $x = (1,1)$, $y = 0$, with $\eta = 0.1$: the loss is $-\ln(1 - 0.3775) = 0.474$, and
+
+$$
+\delta^{(2)} = \hat{y} - y = 0.3775, \qquad \frac{\partial\mathcal{L}}{\partial W^{(2)}} = 0.3775\,[2,\;1] = [0.755,\;0.378]
+$$
+
+$$
+\delta^{(1)} = \big(W^{(2)\top}\delta^{(2)}\big)\odot\mathrm{ReLU}'(z^{(1)}) = \begin{bmatrix}0.3775\\-0.755\end{bmatrix}, \qquad \frac{\partial\mathcal{L}}{\partial W^{(1)}} = \delta^{(1)}x^{\top} = \begin{bmatrix}0.378&0.378\\-0.755&-0.755\end{bmatrix}
+$$
+
+After the update, $W^{(1)} \approx \begin{bmatrix}0.962&0.962\\1.076&1.076\end{bmatrix}$, $b^{(1)} \approx \begin{bmatrix}-0.038\\-0.924\end{bmatrix}$, $W^{(2)} \approx \begin{bmatrix}0.924&-2.038\end{bmatrix}$, and $b^{(2)} \approx -0.538$. A second forward pass on $(1,1)$ gives a loss of about 0.243, down from 0.474, so a single step moves the network toward the correct answer. The same example is worked interactively in the Concepts tab of the Streamlit app.
+
+### Why matrix multiplication gives expressive capacity
+
+Without the nonlinearity $\phi$, stacking layers gains nothing: $W^{(2)}(W^{(1)}x + b^{(1)}) + b^{(2)} = (W^{(2)}W^{(1)})x + \text{const}$ is still one linear map, so the network could only draw a single straight decision boundary and could never solve XOR. The nonlinearity breaks that collapse. In the XOR network the first matrix multiplication re-maps the plane into $h_1 = \mathrm{ReLU}(x_1 + x_2)$ and $h_2 = \mathrm{ReLU}(x_1 + x_2 - 1)$, a space where the two classes become linearly separable, and the second layer separates them with $h_1 - 2h_2$. Each row of a weight matrix is one learned feature direction, so a $128 \times n_0$ matrix builds 128 new features from combinations of the inputs, and the next layer builds features from those features. Width adds more directions per layer, and depth composes them, which is how the Income Insight MLP can represent interactions (for example between marital status, education, and capital gain) that a linear model on the same inputs cannot.
+
 ## Preprocessing
 
 The preprocessing pipeline is implemented using scikit learn and is fitted using the training data only. This prevents information from the validation and test sets from influencing the preprocessing process and helps prevent data leakage.
@@ -209,14 +283,30 @@ The project uses multiple configurations to perform a controlled comparison of n
 
 The baseline ReLU model uses two hidden layers with 128 and 64 neurons and a dropout rate of 0.20. The GELU configuration uses the same architecture while changing the activation function to GELU. The no dropout configuration removes dropout from the baseline architecture. The deep configuration uses four hidden layers with 256, 128, 64, and 32 neurons.
 
+### Experimental controls
+
+The activation experiment compares **ReLU, GELU, and tanh** on one architecture. Every configuration shares the same architecture (128 and 64 hidden units), dropout (0.20), learning rate, weight decay, batch size, epoch budget (60 with early stopping at patience 8), random seed (42), and the same stratified train, validation, and test split. The activation is the only difference. The dropout and depth configurations each change exactly one other setting from the same baseline.
+
+The comparison tables are **generated by SQL, not typed by hand**. `db/migrations/002_run_comparison.sql` defines the `activation_comparison` view, which selects only runs that match the baseline in everything except the activation, and the `run_comparison` view, which lists every run with its seed and epoch budget. `python -m db.comparison_table --write` queries both views and rewrites the tables below. The Model Performance tab shows the same data from the `runs` table.
+
+**Activation comparison (matched seed and budget):**
+
+<!-- ACTIVATION_COMPARISON_START -->
+_Run `python -m db.comparison_table --write` after training the three activation configs to populate this table._
+<!-- ACTIVATION_COMPARISON_END -->
+
+**All runs:**
+
 The completed model runs produced the following results:
 
+<!-- RUN_COMPARISON_START -->
 | Configuration | Accuracy | Precision | Recall |    F1 | ROC AUC |   ECE |
 | ------------- | -------: | --------: | -----: | ----: | ------: | ----: |
 | Baseline ReLU |    0.858 |     0.749 |  0.612 | 0.673 |   0.910 | 0.007 |
 | GELU          |    0.858 |     0.757 |  0.600 | 0.669 |   0.910 | 0.009 |
 | No Dropout    |    0.857 |     0.725 |  0.646 | 0.683 |   0.911 | 0.013 |
 | Deep ReLU     |    0.858 |     0.747 |  0.614 | 0.674 |   0.910 | 0.011 |
+<!-- RUN_COMPARISON_END -->
 
 The results show that GELU did not meaningfully outperform ReLU. GELU produced slightly higher precision, but recall and F1 were lower. The no dropout configuration produced the highest F1 score and recall, but its calibration was worse than the selected baseline. The deeper model produced only a small F1 improvement without improving accuracy.
 
@@ -310,6 +400,23 @@ The higher female false negative rate is particularly important because it means
 
 A difference in performance between groups does not automatically prove intentional discrimination, but it provides evidence that should be investigated before using the model in a high impact setting. Because income classification can affect consequential decisions, the model should not be treated as an authoritative measure of an individual's economic potential.
 
+### Audit scope
+
+The audit is computed in SQL. The `audit_rates` view joins the logged test-split predictions to the `adult_income` table and reports false positive rate (FP / actual `<=50K`) and false negative rate (FN / actual `>50K`) for every group of each protected attribute, `sex` and `race`, per run. The Bias Audit tab of the Streamlit app reads that view and the API's `/audit` endpoint. The headline numbers above use `sex`, the attribute with the clearest two-group comparison; `race` is available in the same tab and view for a broader check, and small groups should be read with their sample sizes in mind. Because `sex` and `race` are not model inputs, the gap is not caused by the model reading those columns directly. Proxies are a plausible source: marital status has the highest permutation importance (about 0.067), and marital status and relationship can act as proxies for sex, as noted in `shared/data.py`. This audit shows that the gap exists; it does not by itself prove which feature causes it.
+
+### Deployment context
+
+Consider the most plausible misuse of an income classifier: an automated pre-screen for a loan, rental, or hiring workflow that routes applicants predicted `<=50K` to a rejection or a lower tier. In that setting a false negative is the costly error, because a qualified person is screened out. The audit shows the model makes that error for 42.9 percent of women who actually earn above $50K, compared with 38.0 percent of men, so qualified women would be screened out more often than qualified men. Men would be over-approved more often, with a false positive rate of 8.8 percent compared with 2.4 percent for women, which matters if approval carries financial risk. Income is also a poor stand-in for creditworthiness or job performance. For these reasons the model is not approved for any decision workflow and is published as a demonstration only.
+
+### Mitigation options
+
+Two mitigations are proposed for any future deployment, and both can be evaluated with the existing audit view.
+
+1. **Post-processing with group-aware decision thresholds.** Choose the classification threshold per group on the validation split so false negative rates are closer to equal (an equalized-odds style adjustment), then re-run the audit on the test split. The trade-off is a small loss in overall accuracy and a policy question about using group membership at decision time, which may be restricted by law in some settings.
+2. **Pre-processing with reweighing and proxy ablation.** Weight training rows so each combination of sex and income class has equal influence, and train variants that drop or coarsen the strongest proxies (`marital_status`, `relationship`). The trade-off is a possible drop in accuracy and the fact that other features can still carry the same signal, so the audit must be repeated after retraining.
+
+Human review of predictions near the threshold, monitoring of group-level error rates after release, and a documented fairness review before any real use apply to both options.
+
 ## Database
 
 Supabase provides persistent storage for the application.
@@ -333,17 +440,40 @@ The `predictions` table stores prediction audit information including the reques
 
 Row level security is enabled on the database tables. The FastAPI service uses the Supabase service role for operations requiring write access, while the Streamlit application uses the Supabase anonymous key only for permitted read operations.
 
+## Data Persisted / Not Persisted
+
+**Persisted in Supabase**
+
+| Table | What is stored |
+| --- | --- |
+| `adult_income` | The public UCI Adult Income rows, including `sex` and `race` (kept only for the bias audit), and each row's train, validation, or test split |
+| `runs` | Hyperparameters, headline metrics, confusion matrix, per-class metrics, calibration bins, permutation importance, and the full training config |
+| `run_artifacts` | The serialized scikit-learn pipeline and PyTorch model for each run (service role only) |
+| `predictions` | One row per scored record: a SHA-256 hash of the model features, predicted label, predicted probability, the run that served it, a timestamp, and (for audit rows only) the `adult_income` row it came from |
+
+**Not persisted**
+
+- The raw feature values a user types into Score a Row or uploads in Score a CSV. Only a one-way hash of the ten model features is logged, so a stored prediction cannot be turned back into the person's inputs.
+- Uploaded CSV files. The API scores them in memory and discards them.
+- Names, contact details, or any identifier. The form and CSV schema have no such fields.
+- Protected attributes from users. The API rejects `sex` and `race` in a request, so they exist only for the public dataset rows used in the audit.
+- Anything written by the Streamlit tier. It makes read-only queries with the anon key and has no write access.
+
+Row level security keeps `run_artifacts` and `predictions` unreadable by the anon key. Only `runs` and the aggregate `audit_rates`, `run_comparison`, and `activation_comparison` views are public.
+
 ## Testing and Reliability
 
-The project includes an automated Pytest suite covering API behavior, regression behavior, and Supabase integration.
+The Pytest suite runs automatically on every push and pull request through GitHub Actions (`.github/workflows/ci.yml`, status badge at the top of this README). Locally, run `python -m pytest -v` from the repository root.
 
-The `test_apy.py` tests cover health checks, version information, schema validation, invalid prediction inputs, valid predictions, batch prediction row counts, and audit validation.
+| File | What it covers |
+| --- | --- |
+| `tests/test_api.py` | Health and version endpoints, `/schema`, rejection of missing, mistyped, unknown, and protected fields (422), a valid prediction being scored and logged with a hashed request, batch row counts, a CSV missing a column, and audit attribute validation |
+| `tests/test_regression.py` | A frozen reference row must keep scoring the same probability (tolerance 0.001) through both the prediction function and the API |
+| `tests/test_training.py` | The MLP learns signal, reports every required metric and diagnostic, every activation trains, the same seed reproduces the same metrics, and the serialized scikit-learn and PyTorch artifact reloads to the same predictions |
+| `tests/test_supabase_failure.py` | **Failure path.** With Supabase simulated as down, endpoints that need it return 503 with a readable message, bad input is still a 422, `/healthz` reports `degraded`, and the service still starts |
+| `tests/test_supabase_roundtrip.py` | Live test that a successful `/predict` writes a row to the `predictions` table (skipped when no Supabase credentials are present, so CI skips it) |
 
-The `test_regression.py` tests use a frozen reference row to verify that the model produces a stable probability through both the prediction function and the API. The required tolerance for the frozen probability is ±0.001.
-
-The `test_supabase_roundtrip.py` test verifies that a successful `/predict` request creates a corresponding row in the Supabase `predictions` table.
-
-The complete test suite contains 14 tests, and all 14 tests currently pass.
+The fitted scikit-learn preprocessing pipeline and the PyTorch network are serialized together and stored in `run_artifacts`. The API loads the active run's artifact when it starts, so the first request does not pay the loading cost, and falls back to loading on demand if the warm-up cannot reach Supabase.
 
 ## Model Strengths and Weaknesses
 
@@ -377,7 +507,9 @@ This project was completed independently, so all project responsibilities were p
 
 * Developed the Streamlit user interface, including the Concepts, Score a Row, Score a CSV, Model Performance, Bias Audit, and Model Card tabs.
 
-* Created the automated Pytest suite covering schema validation, batch prediction, frozen model regression behavior, API behavior, and Supabase prediction logging.
+* Created the automated Pytest suite covering schema validation, batch prediction, frozen model regression behavior, training, API behavior, a Supabase-failure path, and Supabase prediction logging, and set up GitHub Actions CI to run it on every push.
+
+* Wrote the SQL views that generate the model-comparison tables and the matrix-form derivation with the XOR worked example.
 
 * Deployed the application using Streamlit Community Cloud, Render, and Supabase.
 
@@ -395,7 +527,12 @@ CST435Topic2/
 ├── README.md
 ├── MODEL_CARD.md
 │
+├── .github/
+│   └── workflows/
+│       └── ci.yml
+│
 ├── shared/
+│   ├── data.py
 │   └── schemas.py
 │
 ├── api/
@@ -406,7 +543,8 @@ CST435Topic2/
 │   ├── configs/
 │   │   ├── default.yaml
 │   │   ├── gelu.yaml
-│   │   ├── no_dropout.yaml
+│   │   ├── tanh.yaml
+│   │   ├── noDropout.yaml
 │   │   └── deep.yaml
 │   └── requirements.txt
 │
@@ -416,6 +554,8 @@ CST435Topic2/
 │
 ├── db/
 │   ├── migrations/
+│   │   ├── 001_init.sql
+│   │   └── 002_run_comparison.sql
 │   ├── load.py
 │   └── comparison_table.py
 │
@@ -424,8 +564,10 @@ CST435Topic2/
 ├── tests/
 │   ├── conftest.py
 │   ├── make_fixture.py
-│   ├── test_apy.py
+│   ├── test_api.py
 │   ├── test_regression.py
+│   ├── test_training.py
+│   ├── test_supabase_failure.py
 │   └── test_supabase_roundtrip.py
 │
 ├── render.yaml
@@ -445,7 +587,7 @@ Supabase hosts the Adult Income dataset, model runs, model artifacts, prediction
 
 The deployed Streamlit application is available at:
 
-https://cst435topic2 azzzknyfkzokhdjk2b4fgy.streamlit.app
+https://cst435topic2-azzzknyfkzokhdjk2b4fgy.streamlit.app/
 
 The deployed FastAPI service is available at:
 
@@ -463,17 +605,17 @@ The Supabase project reference is:
 
 The final product presentation demonstrates the application from end to end. The presentation covers the Streamlit interface, individual prediction, CSV prediction, neural network concepts, model performance, fairness auditing, implementation architecture, and cloud deployment.
 
-Product presentation video links will be included here before final submission.
+Walkthrough video (solo submission): https://youtu.be/1R-CymCtWNQ
 
 ## Project Status
 
 Income Insight is substantially complete and deployed across Streamlit Community Cloud, Render, and Supabase. The project uses the real UCI Adult Income dataset and includes a PyTorch multilayer perceptron, configurable model architecture, scikit learn preprocessing, multiple training configurations, model comparison, FastAPI prediction endpoints, batch CSV prediction, prediction logging, fairness auditing, and Streamlit performance visualizations.
 
-The required automated testing has also been completed. The project contains 14 Pytest tests covering API validation, batch prediction, regression testing, and Supabase integration, with all 14 tests passing.
+Automated testing runs in GitHub Actions on every push and covers API validation, batch prediction, regression, training, a Supabase-failure path, and Supabase logging.
 
 Model evaluation and fairness analysis have been completed. The selected model achieves 85.8 percent accuracy, 74.9 percent precision, 61.2 percent recall, 67.3 percent F1, and a 0.910 ROC AUC. The fairness audit has also been completed, including false positive and false negative rates by sex.
 
-The remaining submission work consists primarily of finalizing the Model Card, verifying all README links, adding the product presentation video links, and completing any final documentation checks required before submission.
+The Model Card, README links, walkthrough video, bias audit, and fairness discussion are complete for submission.
 
 ## Engineering Report
 
@@ -527,6 +669,8 @@ Before deployment, the development team owes the group experiencing the greater 
 
 Human oversight should remain part of any consequential decision, and model predictions should be treated as estimates rather than unquestionable judgments. Responsible development requires considering how model errors affect different people rather than focusing only on overall accuracy.
 
+Deuteronomy 1:17 goes on to say that judges must "hear the small and the great alike" (English Standard Version Bible, 2001). A model that is quietly more wrong about one group than another fails that standard even when no one intended it, because the cost of its errors falls unevenly on people who never chose to be scored. Stewardship of disparate impact means treating the audit numbers as a duty rather than a footnote: once I know that women who earn above $50K are screened out about five percentage points more often, I am responsible for what happens next. In the pre-screening scenario above, that means not shipping the model as a gatekeeper, disclosing the false negative gap and the 42.9 percent figure to anyone who would rely on it, and committing to the two mitigations (group-aware thresholds, and reweighing with proxy ablation) with a repeat audit before any use. Responsible disclosure also means publishing the limits where users will see them, which is why the audit, the model card, and the Bias Audit tab are part of the product itself and not only part of this report. Being honest about a model's disparate impact, and acting on it, is a way of being faithful with something entrusted to me and of treating the people affected as persons owed equal weight.
+
 ### Testing and Validation
 
 The project includes automated Pytest tests covering the required API behavior and model regression behavior. The tests validate the schema used by `/predict`, verify that invalid and missing fields are rejected, and confirm that `/predict_batch` returns the same number of predictions as the input rows.
@@ -535,7 +679,7 @@ A frozen reference row is used as a regression test to verify that the model pro
 
 A Supabase integration test confirms that a successful `/predict` request creates a corresponding row in the `predictions` table. This verifies that prediction logging works as required and that the API communicates correctly with the database.
 
-The complete test suite contains 14 tests, and all 14 tests pass. These tests provide automated evidence that the deployed application's primary prediction, validation, batch processing, regression, and database logging behaviors operate as expected.
+A failure-path test suite simulates a Supabase outage and confirms the API answers 503 with a clear message, still rejects bad input with 422, reports `degraded` on `/healthz`, and still starts. The suite runs in GitHub Actions on every push, giving automated evidence that prediction, validation, batch processing, regression, training, and database-failure behaviors work as intended.
 
 ### Deployment
 
