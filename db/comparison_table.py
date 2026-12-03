@@ -1,13 +1,18 @@
-"""Generate the README configuration-comparison table from SQL.
+"""Generate the README comparison tables from SQL.
 
-    python -m db.comparison_table            # print the markdown table
+    python -m db.comparison_table            # print both markdown tables
     python -m db.comparison_table --write    # also update README.md in place
 
-Reads the ``run_comparison`` view (db/migrations/002_run_comparison.sql). With
---write, the table replaces whatever sits between these two markers in README.md:
+Reads two Supabase views (db/migrations/002_run_comparison.sql):
+  * ``activation_comparison`` - the controlled ReLU / GELU / tanh experiment
+    (runs that match the baseline in everything except the activation)
+  * ``run_comparison``        - every run, with its seed and epoch budget
 
-    <!-- RUN_COMPARISON_START -->
-    <!-- RUN_COMPARISON_END -->
+With --write, each table replaces whatever sits between its pair of markers in
+README.md:
+
+    <!-- ACTIVATION_COMPARISON_START -->  ...  <!-- ACTIVATION_COMPARISON_END -->
+    <!-- RUN_COMPARISON_START -->         ...  <!-- RUN_COMPARISON_END -->
 """
 from __future__ import annotations
 
@@ -18,13 +23,24 @@ from pathlib import Path
 from api import db
 
 README = Path(__file__).resolve().parent.parent / "README.md"
-START, END = "<!-- RUN_COMPARISON_START -->", "<!-- RUN_COMPARISON_END -->"
 
-COLUMNS = [
-    ("run_id", "Run"), ("name", "Config"), ("hidden_sizes", "Hidden sizes"),
-    ("activation", "Activation"), ("dropout", "Dropout"), ("best_epoch", "Best epoch"),
+ACTIVATION_COLUMNS = [
+    ("run_id", "Run"), ("activation", "Activation"), ("hidden_sizes", "Hidden sizes"),
+    ("dropout", "Dropout"), ("epochs", "Epochs"), ("seed", "Seed"), ("best_epoch", "Best epoch"),
     ("accuracy", "Accuracy"), ("precision", "Precision"), ("recall", "Recall"),
     ("f1", "F1"), ("roc_auc", "ROC-AUC"), ("ece", "ECE"),
+]
+RUN_COLUMNS = [
+    ("run_id", "Run"), ("name", "Config"), ("hidden_sizes", "Hidden sizes"),
+    ("activation", "Activation"), ("dropout", "Dropout"), ("epochs", "Epochs"),
+    ("seed", "Seed"), ("best_epoch", "Best epoch"),
+    ("accuracy", "Accuracy"), ("precision", "Precision"), ("recall", "Recall"),
+    ("f1", "F1"), ("roc_auc", "ROC-AUC"), ("ece", "ECE"),
+]
+# (view, order column, columns, marker prefix)
+TABLES = [
+    ("activation_comparison", "activation", ACTIVATION_COLUMNS, "ACTIVATION_COMPARISON"),
+    ("run_comparison", "run_id", RUN_COLUMNS, "RUN_COMPARISON"),
 ]
 
 
@@ -38,25 +54,30 @@ def _fmt(value) -> str:
     return str(value)
 
 
-def build_table() -> str:
-    rows = db.get_client().table("run_comparison").select("*").order("run_id").execute().data
-    header = "| " + " | ".join(label for _, label in COLUMNS) + " |"
-    divider = "|" + "|".join("---" for _ in COLUMNS) + "|"
-    body = ["| " + " | ".join(_fmt(r[key]) for key, _ in COLUMNS) + " |" for r in rows]
+def build_table(view: str, order: str, columns: list) -> str:
+    rows = db.get_client().table(view).select("*").order(order).execute().data
+    header = "| " + " | ".join(label for _, label in columns) + " |"
+    divider = "|" + "|".join("---" for _ in columns) + "|"
+    body = ["| " + " | ".join(_fmt(r.get(key)) for key, _ in columns) + " |" for r in rows]
     return "\n".join([header, divider, *body])
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--write", action="store_true", help="update README.md in place")
-    table = build_table()
-    print(table)
-    if parser.parse_args().write:
-        text = README.read_text(encoding="utf-8")
-        if START not in text or END not in text:
-            raise SystemExit(f"Add the {START} / {END} markers to README.md first.")
-        pattern = re.compile(re.escape(START) + r".*?" + re.escape(END), re.DOTALL)
-        README.write_text(pattern.sub(f"{START}\n{table}\n{END}", text), encoding="utf-8")
+    write = parser.parse_args().write
+    text = README.read_text(encoding="utf-8") if write else ""
+    for view, order, columns, prefix in TABLES:
+        table = build_table(view, order, columns)
+        print(f"\n## {view}\n{table}")
+        if write:
+            start, end = f"<!-- {prefix}_START -->", f"<!-- {prefix}_END -->"
+            if start not in text or end not in text:
+                raise SystemExit(f"Add the {start} / {end} markers to README.md first.")
+            pattern = re.compile(re.escape(start) + r".*?" + re.escape(end), re.DOTALL)
+            text = pattern.sub(lambda _m: f"{start}\n{table}\n{end}", text)
+    if write:
+        README.write_text(text, encoding="utf-8")
         print("\nREADME.md updated.")
 
 
