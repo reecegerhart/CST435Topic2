@@ -124,6 +124,20 @@ with concepts:
         r"\hat{y} = \sigma\big(Z^{(L)}\big) = \frac{1}{1+e^{-Z^{(L)}}}"
     )
 
+    st.markdown(
+        r"""**Shapes.** Let $n_0$ be the number of encoded input features, $n_\ell$ the width of
+layer $\ell$ (baseline: $n_1=128$, $n_2=64$, $n_3=1$) and $n$ the rows in a batch.
+
+| Object | Shape |
+|---|---|
+| $A^{(0)}$ (input batch) | $n_0 \times n$ |
+| $W^{(\ell)}$ and $\partial\mathcal{L}/\partial W^{(\ell)}$ | $n_\ell \times n_{\ell-1}$ |
+| $b^{(\ell)}$ and $\partial\mathcal{L}/\partial b^{(\ell)}$ | $n_\ell \times 1$ |
+| $Z^{(\ell)}$, $A^{(\ell)}$, $\delta^{(\ell)}$ | $n_\ell \times n$ |
+
+Each product checks out: $(n_\ell \times n_{\ell-1})(n_{\ell-1} \times n) = n_\ell \times n$."""
+    )
+
     st.subheader("Cost function")
     st.markdown("We measure the error with binary cross-entropy, averaged over the $n$ rows:")
     st.latex(
@@ -198,6 +212,18 @@ with concepts:
         "Running the forward pass on $(1,1)$ again gives a loss of about 0.243, down from 0.474, "
         "so one step moved the network toward the right answer. Our real model does exactly this "
         "in `api/training.py`, with `loss.backward()` computing these gradients automatically."
+    )
+
+    st.subheader("Why matrix multiplication gives expressive capacity")
+    st.markdown(
+        r"""Without the activation $\phi$, two layers collapse into one linear map,
+$W^{(2)}(W^{(1)}x+b^{(1)})+b^{(2)} = (W^{(2)}W^{(1)})x + \text{const}$, which can only draw a straight
+boundary and cannot solve XOR. The nonlinearity prevents that collapse. In the XOR network the first
+matrix multiplication re-maps the plane to $h_1=\mathrm{ReLU}(x_1+x_2)$ and
+$h_2=\mathrm{ReLU}(x_1+x_2-1)$, where the classes become linearly separable and $h_1-2h_2$ separates
+them. Each row of a weight matrix is one learned feature direction, so a $128 \times n_0$ matrix builds
+128 new features from combinations of the inputs, and the next layer builds features from those.
+Width adds directions, and depth composes them."""
     )
 
     st.subheader("From probability to a decision")
